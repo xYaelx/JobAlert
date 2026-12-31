@@ -1,10 +1,15 @@
+import asyncio
+import json
+import os
+import shutil
+import tempfile
 import openai
 from pathlib import Path
 from typing import Literal
 from abc import ABC, abstractmethod
 from enum import Enum
 from openai import AsyncOpenAI
-from config import GPT_API_KEY
+from config import GPT_API_KEY, CLASSIFIER_PROVIDER, CLAUDE_CODE_MODEL
 
 # Set API key
 openai.api_key = GPT_API_KEY
@@ -57,6 +62,35 @@ def build_system_prompt(profile: str) -> str:
     return SYSTEM_PROMPT_TEMPLATE.format(profile=profile)
 
 
+def build_user_message(text: str) -> str:
+    """The user turn both providers send: the normalized post and nothing else."""
+    return f'Message: "{text}"'
+
+
+def parse_label(raw: str | None) -> JobLabel | None:
+    """Shared output rule: the reply, stripped and lowercased, must be exactly one label."""
+    if not raw:
+        return None
+    result = raw.strip().lower()
+    return result if result in JOB_LABELS else None
+
+
+class ClassifierError(Exception):
+    """A classification that produced no label. Messages never contain post text."""
+
+
+class ClassifierCallError(ClassifierError):
+    """The call itself failed: timeout, launch failure, non-zero exit, unusable or error response."""
+
+
+class EmptyOutputError(ClassifierError):
+    """The model replied with nothing."""
+
+
+class InvalidOutputError(ClassifierError):
+    """The model replied with something other than exactly one label."""
+
+
 class LLMClassifier(ABC):
     """Abstract base class for LLM-based classifiers.
 
@@ -91,27 +125,21 @@ class OpenAIClassifier(LLMClassifier):
                 reasoning_effort="none",  # also what allows temperature on this model
                 messages=[
                     {"role": "system", "content": self.system_prompt},
-                    {"role": "user", "content": f'Message: "{text}"'}
+                    {"role": "user", "content": build_user_message(text)}
                 ],
                 temperature=0,
                 max_completion_tokens=5,  # labels span several tokens ("not_relevant")
             )
 
-            # FIX 1: Safely handle potential None value for content
-            raw_content = response.choices[0].message.content
-            if not raw_content:
-                return "not_relevant"
-
-            result = raw_content.strip().lower()
-
-            if result in JOB_LABELS:
-                return result
-
-            return "not_relevant"
+            # Empty or unparseable replies fall back to not_relevant (existing OpenAI behaviour)
+            return parse_label(response.choices[0].message.content) or "not_relevant"
 
         except Exception as e:
             print(f"Error in LLM classification: {e}")
             return "not_relevant"
+
+    def describe(self) -> str:
+        return "openai (model: gpt-6-luna)"
 
 class AnthropicClassifier(LLMClassifier):
     """LLM classifier using Anthropic's Claude models. Stub."""
@@ -119,12 +147,126 @@ class AnthropicClassifier(LLMClassifier):
         raise NotImplementedError("Anthropic classification not yet implemented")
 
 
+# Environment for the claude subprocess: never bill the API, never inherit this machine's Claude Code
+# session or cloud-provider routing, and never load CLAUDE.md or auto memory
+_DROPPED_ENV = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE"}
+_KEPT_CLAUDE_ENV = {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"}  # where the subscription login lives
+_ISOLATION_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+
+
+def claude_subprocess_env(base: dict[str, str]) -> dict[str, str]:
+    env = {
+        name: value for name, value in base.items()
+        if name not in _DROPPED_ENV
+        and not (name.startswith("CLAUDE_") and name not in _KEPT_CLAUDE_ENV)
+    }
+    env.update(_ISOLATION_ENV)
+    return env
+
+
+async def run_cli_subprocess(argv: list[str], stdin: bytes, env: dict, cwd: str, timeout: float):
+    """Run argv without a shell, feed stdin, return (returncode, stdout, stderr). Kills on timeout."""
+    process = await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=env,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout)
+    except BaseException:
+        process.kill()
+        await process.wait()
+        raise
+    return process.returncode, stdout, stderr
+
+
+class ClaudeCodeClassifier(LLMClassifier):
+    """Classifier that calls `claude -p` with the Claude subscription login (no API key).
+
+    The post is the only user input and goes over stdin; the system prompt replaces Claude Code's.
+    All tools, MCP servers, skills, hooks, settings files, CLAUDE.md and auto memory are off, and the
+    process runs in a fresh empty folder. `--bare` is not used: it never reads the subscription login.
+    """
+
+    def __init__(self, system_prompt: str | None = None, executable: str | None = None,
+                 model: str | None = None, timeout: float = 120, run_cli=run_cli_subprocess):
+        self.system_prompt = system_prompt if system_prompt is not None else build_system_prompt(load_profile())
+        self.executable = executable or shutil.which("claude")
+        if not self.executable:
+            raise FileNotFoundError("claude CLI not found on PATH")
+        self.model = model or CLAUDE_CODE_MODEL
+        self.timeout = timeout
+        self.run_cli = run_cli
+        self.models_seen: set[str] = set()
+
+    def build_argv(self) -> list[str]:
+        return [
+            self.executable, "-p",
+            "--output-format", "json",
+            "--model", self.model,
+            "--system-prompt", self.system_prompt,
+            "--tools", "",                       # no built-in tools
+            "--strict-mcp-config",               # no MCP servers
+            "--disable-slash-commands",          # no skills or commands
+            "--setting-sources", "",             # no user/project/local settings files
+            "--settings", json.dumps({"disableAllHooks": True}),
+            "--no-session-persistence",
+            "--max-turns", "1",
+        ]
+
+    async def classify(self, text: str) -> JobLabel:
+        stdin = build_user_message(text).encode("utf-8")
+        env = claude_subprocess_env(dict(os.environ))
+        with tempfile.TemporaryDirectory(prefix="jobalert-claude-") as cwd:
+            try:
+                returncode, stdout, stderr = await self.run_cli(self.build_argv(), stdin, env, cwd, self.timeout)
+            except (TimeoutError, asyncio.TimeoutError):
+                raise ClassifierCallError(f"claude -p timed out after {self.timeout}s") from None
+            except OSError as exc:
+                raise ClassifierCallError(f"claude -p could not start ({type(exc).__name__})") from None
+
+        if returncode != 0:
+            detail = stderr.decode("utf-8", "replace").strip()[-300:]
+            raise ClassifierCallError(f"claude -p exited with code {returncode}: {detail}")
+        try:
+            payload = json.loads(stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ClassifierCallError("claude -p returned output that is not JSON") from None
+        if not isinstance(payload, dict):
+            raise ClassifierCallError("claude -p returned unexpected JSON")
+        self.models_seen.update((payload.get("modelUsage") or {}).keys())
+        result = payload.get("result")
+        if payload.get("is_error"):
+            raise ClassifierCallError(f"claude -p reported an error: {str(result)[:300]}")
+        if result is None or not str(result).strip():
+            raise EmptyOutputError("claude -p returned an empty reply")
+        label = parse_label(str(result))
+        if label is None:
+            raise InvalidOutputError(f"claude -p reply is not one of the labels ({len(str(result))} chars)")
+        return label
+
+    def describe(self) -> str:
+        seen = ", ".join(sorted(self.models_seen)) or "none reported yet"
+        return f"claude_code (requested model: {self.model}; models reported by the CLI: {seen})"
+
+
+PROVIDERS = ("openai", "claude_code")
+
+
+def create_classifier(provider: str | None = None) -> LLMClassifier:
+    """Build the classifier named by CLASSIFIER_PROVIDER (default "openai")."""
+    provider = provider or CLASSIFIER_PROVIDER
+    if provider == "openai":
+        return OpenAIClassifier()
+    if provider == "claude_code":
+        return ClaudeCodeClassifier()
+    raise ValueError(f"unknown CLASSIFIER_PROVIDER (expected one of: {', '.join(PROVIDERS)})")
+
+
 async def classify_with_llm(text: str) -> JobLabel:
     """
-    Convenience function. 
-    Note: For production efficiency, you might want to reuse a 
-    single OpenAIClassifier instance rather than creating a new client 
-    per request.
+    Convenience function.
+    Note: For production efficiency, you might want to reuse a
+    single classifier instance rather than creating a new one per request.
     """
-    classifier = OpenAIClassifier()
+    classifier = create_classifier()
     return await classifier.classify(text)
