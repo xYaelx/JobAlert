@@ -49,8 +49,11 @@ def make_client() -> TelegramClient:
 
 async def main(argv: list[str] | None = None, output_path=OUTPUT_PATH, client_factory=make_client) -> None:
     parser = argparse.ArgumentParser(description="Export recent channel messages for manual labeling.")
-    parser.add_argument("--force", action="store_true", help=f"overwrite an existing {OUTPUT_PATH}")
+    parser.add_argument("--output", metavar="PATH", help=f"CSV file to write (default: {OUTPUT_PATH})")
+    parser.add_argument("--force", action="store_true", help="overwrite the output file if it already exists")
     args = parser.parse_args(argv)
+    if args.output is not None:
+        output_path = args.output
 
     # An existing export may hold hand-written labels: refuse before contacting Telegram
     if os.path.exists(output_path) and not args.force:

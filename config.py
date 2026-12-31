@@ -13,6 +13,11 @@ TARGET_CHANNELS = {
     '@hitechjobsdatascience': 'Hi-Tech Jobs - Data Science',
 }
 
+# Classifier provider: "openai" (API key) or "claude_code" (claude -p with the Claude subscription login)
+CLASSIFIER_PROVIDER = os.getenv("CLASSIFIER_PROVIDER", "openai").strip().lower()
+# Model alias or full name passed to claude -p; the model actually used is read from its JSON output
+CLAUDE_CODE_MODEL = os.getenv("CLAUDE_CODE_MODEL", "sonnet").strip()
+
 # Job-post prefilter keywords, as plain phrases matched against normalized text
 JOB_KEYWORDS = [
     "computer vision", "deep learning", "machine learning",

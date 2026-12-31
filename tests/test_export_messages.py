@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -119,6 +120,44 @@ def test_main_writes_output_when_none_exists(tmp_path):
     asyncio.run(main([], output_path=output, client_factory=lambda: client))
 
     assert len(read_rows(output)) == len(client.fetched) > 0
+
+
+def test_main_default_output_is_jobs_messages_csv_in_working_folder():
+    # conftest runs each test in its own temporary working folder
+    client = FakeSessionClient()
+
+    asyncio.run(main([], client_factory=lambda: client))
+
+    assert len(read_rows("jobs_messages.csv")) == len(client.fetched) > 0
+
+
+def test_output_flag_writes_to_the_given_path(tmp_path):
+    output = tmp_path / "eval" / "pilot_export.csv"
+    output.parent.mkdir()
+    client = FakeSessionClient()
+
+    asyncio.run(main(["--output", str(output)], client_factory=lambda: client))
+
+    assert len(read_rows(output)) == len(client.fetched) > 0
+    assert not os.path.exists("jobs_messages.csv")  # default target left alone
+
+
+def test_output_flag_refuses_existing_target_without_force(tmp_path):
+    output = tmp_path / "pilot_export.csv"
+    output.write_bytes(EXISTING_EXPORT)
+    created = []
+
+    def client_factory():
+        created.append(True)
+        return FakeSessionClient()
+
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(main(["--output", str(output)], client_factory=client_factory))
+
+    message = str(excinfo.value.code)
+    assert "already exists" in message and "--force" in message
+    assert output.read_bytes() == EXISTING_EXPORT
+    assert created == []  # Telegram is never contacted
 
 
 def test_failed_fetch_keeps_existing_output_even_with_force(tmp_path):
