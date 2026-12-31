@@ -48,6 +48,47 @@ def test_classifier_loads_profile_at_runtime(tmp_path, monkeypatch):
     assert SYNTHETIC_PROFILE in classifier.system_prompt
 
 
+class RecordingFakeClient:
+    """Fake AsyncOpenAI: records create() kwargs and replies with a fixed label. No network."""
+
+    def __init__(self, reply):
+        from types import SimpleNamespace
+        self.calls = []
+        self._reply = reply
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **kwargs):
+        from types import SimpleNamespace
+        self.calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self._reply))])
+
+
+def offline_classifier(client):
+    classifier = object.__new__(llm_classifier.OpenAIClassifier)  # no real client, no profile file
+    classifier.client = client
+    classifier.system_prompt = "synthetic system prompt"
+    return classifier
+
+
+def test_classify_calls_gpt_6_luna_with_no_reasoning_and_completion_token_cap():
+    import asyncio
+    client = RecordingFakeClient("borderline")
+
+    label = asyncio.run(offline_classifier(client).classify("synthetic post text"))
+
+    assert label == "borderline"
+    assert client.calls == [{
+        "model": "gpt-6-luna",
+        "reasoning_effort": "none",
+        "messages": [
+            {"role": "system", "content": "synthetic system prompt"},
+            {"role": "user", "content": 'Message: "synthetic post text"'},
+        ],
+        "temperature": 0,
+        "max_completion_tokens": 5,
+    }]
+
+
 def test_profile_appears_only_at_the_template_placeholder():
     # The tracked template must not hard-code profile details; the profile
     # supplied at runtime is inserted only where {profile} stands

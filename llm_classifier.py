@@ -87,13 +87,14 @@ class OpenAIClassifier(LLMClassifier):
         """Classify a job post using OpenAI GPT-4."""
         try:
             response = await self.client.chat.completions.create(
-                model="gpt-4",
+                model="gpt-6-luna",
+                reasoning_effort="none",  # also what allows temperature on this model
                 messages=[
                     {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": f'Message: "{text}"'}
                 ],
                 temperature=0,
-                max_tokens=5,  # labels span several tokens ("not_relevant")
+                max_completion_tokens=5,  # labels span several tokens ("not_relevant")
             )
 
             # FIX 1: Safely handle potential None value for content
